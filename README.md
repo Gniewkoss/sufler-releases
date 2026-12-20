@@ -18,7 +18,7 @@ Kod źródłowy jest prywatny. Strona: https://sufler-landing.vercel.app
   komputer”, kliknij **Więcej informacji → Uruchom mimo to** (instalator nie ma jeszcze certyfikatu).
   Przy pierwszym starcie zezwól na dostęp w sieci prywatnej, żeby telefony widzów się łączyły.
 
-Sumy kontrolne SHA-256 są w pliku `SHA256SUMS.txt` przy każdym wydaniu.
+Sumy kontrolne SHA-256 są w pliku `latest.json` przy każdym wydaniu.
 
 ---
 
