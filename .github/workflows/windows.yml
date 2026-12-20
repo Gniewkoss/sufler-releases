@@ -141,7 +141,8 @@ jobs:
             }
             if (Test-Path $updLog) { Get-Content $updLog }
             if (-not $ok) {
-              Write-Host "--- dziennik Suflera (aktualizacja)"; Select-String -Path (Join-Path $data2 "logs\sufler.log") -Pattern "ktualiz|update|Traceback|Error" | Select-Object -Last 30 | ForEach-Object { $_.Line }
+              Write-Host "--- dziennik Suflera"; Get-Content (Join-Path $data2 "logs\sufler.log") -Tail 40
+              foreach ($f in Get-ChildItem (Join-Path $env:APPDATA "Sufler\logs") -ErrorAction SilentlyContinue) { Write-Host "--- $($f.Name)"; Get-Content $f.FullName -Tail 30 }
               Write-Host "--- folder aktualizacji"; Get-ChildItem (Join-Path $env:LOCALAPPDATA "Sufler\updates") -ErrorAction SilentlyContinue | Format-Table Name, Length | Out-String | Write-Host
               Write-Host "--- procesy"; Get-CimInstance Win32_Process | Where-Object { $_.Name -match "powershell|Sufler|setup" } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }
               throw "po aktualizacji Sufler nie wstał"
