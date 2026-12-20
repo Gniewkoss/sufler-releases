@@ -114,11 +114,45 @@ jobs:
           Get-Process Sufler -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 3
 
-          # 3) odinstalowanie
+          # 3) aktualizacja z aplikacji: opis „nowszej” wersji (file://) wskazuje ten sam instalator.
+          #    Sufler pobiera go, sprawdza sumę, zamyka się, instaluje po cichu i uruchamia ponownie.
+          $updLog = Join-Path $env:APPDATA "Sufler\logs\update.log"
+          $hasUpdater = Select-String -Path (Join-Path $PWD "sufler_align\updates.py") -Pattern "launch_windows_setup" -Quiet
+          if ($hasUpdater) {
+            $updDir = Join-Path $env:RUNNER_TEMP "upd"; New-Item -ItemType Directory -Force $updDir | Out-Null
+            $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+            $man = Join-Path $updDir "latest.json"
+            @{ version = "99.0.0"; notes = "test"; assets = @{ windows = @{ url = ([Uri]$setup).AbsoluteUri; size = (Get-Item $setup).Length; sha256 = $sha } } } |
+              ConvertTo-Json -Depth 5 | Set-Content $man -Encoding UTF8
+            $env:SUFLER_UPDATE_URL = ([Uri]$man).AbsoluteUri; $env:SUFLER_PORT = "8143"
+            $old = Start-Process $exe -PassThru
+            $base = "http://127.0.0.1:8143"
+            for ($i = 0; $i -lt 90; $i++) { try { Invoke-WebRequest "$base/listen" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep 1 } }
+            $st = Invoke-RestMethod -Method Post "$base/api/v1/app/update/check"
+            Write-Host "aktualizacja: jest $($st.current), dostępna $($st.latest), można $($st.can_install) $($st.why_not)"
+            if (-not $st.can_install) { throw "aplikacja nie proponuje aktualizacji" }
+            Invoke-RestMethod -Method Post "$base/api/v1/app/update/install" | Out-Null
+            $old.WaitForExit(60000) | Out-Null
+            if (-not $old.HasExited) { throw "stara wersja się nie zamknęła" }
+            $ok = $false
+            for ($i = 0; $i -lt 180 -and -not $ok; $i++) {
+              Start-Sleep 1
+              try { Invoke-WebRequest "$base/listen" -UseBasicParsing -TimeoutSec 2 | Out-Null; $ok = $true } catch {}
+            }
+            if (Test-Path $updLog) { Get-Content $updLog }
+            if (-not $ok) { throw "po aktualizacji Sufler nie wstał" }
+            if (-not (Select-String -Path $updLog -Pattern "kodem 0" -Quiet)) { throw "instalator aktualizacji nie skończył się kodem 0" }
+            Write-Host "Aktualizacja z aplikacji: OK"
+            Get-Process Sufler -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 3
+            Remove-Item Env:SUFLER_UPDATE_URL
+          }
+
+          # 4) odinstalowanie
           $u = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
           if (Test-Path $dir) { throw "folder programu został po odinstalowaniu" }
-          Write-Host "Instalacja, próba, mowa i odinstalowanie: OK"
+          Write-Host "Instalacja, próba, mowa, aktualizacja i odinstalowanie: OK"
 
       - name: Dołożenie do wydania i latest.json
         if: inputs.publish
