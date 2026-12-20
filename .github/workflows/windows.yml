@@ -13,6 +13,10 @@ on:
         description: "Gałąź albo commit kodu Suflera"
         required: true
         default: main
+      publish:
+        description: "Dołożyć instalator do wydania (bez zaznaczenia: tylko build i testy)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -117,6 +121,7 @@ jobs:
           Write-Host "Instalacja, próba, mowa i odinstalowanie: OK"
 
       - name: Dołożenie do wydania i latest.json
+        if: inputs.publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
