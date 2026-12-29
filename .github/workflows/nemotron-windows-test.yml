@@ -1,0 +1,62 @@
+# Jednorazowy pomiar: czy polski Nemotron nadąża na zwykłym procesorze z Windows. Niczego nie publikuje.
+name: Test Nemotrona na Windows
+on:
+  push:
+    branches: [test/nemotron-windows]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+        proba: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env: { PYTHONUTF8: "1" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Gniewkoss/speech-translate
+          ref: main
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: |
+            sufler_align/stt
+            models/vosk-pl
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Silnik, model i nagranie (LibriVox, domena publiczna)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -q numpy vosk psutil imageio-ffmpeg
+          get() { curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2"; echo "$3  $1" | $4 -c -; }
+          get nemo.zip https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/nemo-speech-0.3.1-windows-x86_64-cpu.zip 18b422adc6866fcc0778c6505a5ea0bd5d4e10e4916cde6b8687b63ac25ae3c8 sha256sum
+          get pl.gguf https://huggingface.co/shefowl/nemotron-3.5-asr-streaming-0.6b-pl-GGUF/resolve/01967966a282680943374ba92a75028f869f47db/nemotron-3.5-asr-streaming-0.6b-pl.q8_0.gguf e03d4c04bfea220ffb7839e88c38a5e3eef2a9c34a007488a88f743dada56c27 sha256sum
+          get d.mp3 https://archive.org/download/moralnosc_pani_dulskiej_1005_librivox/dulskiej_1_zapolska.mp3 3c9b58ab79a8edcf5ddb1c8c5b01d8c5439865e6 sha1sum
+          unzip -q nemo.zip -d nemo
+          "$(python -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" -v error -y -i d.mp3 -t 900 -ac 1 -ar 16000 -c:a pcm_s16le d.wav
+      - name: Pomiary
+        shell: pwsh
+        run: |
+          $c = Get-CimInstance Win32_Processor
+          Write-Host "PROCESOR $($c.Name) | rdzenie $($c.NumberOfCores) | watki $($c.NumberOfLogicalProcessors) | $($c.MaxClockSpeed) MHz"
+          $lib = (Get-ChildItem nemo -Recurse -Filter nemo_speech_asr_c.dll).FullName
+          $a = "--worker","src/sufler_align/stt","--lib",$lib,"--model","pl.gguf","--vosk","src/models/vosk-pl","--wav","d.wav"
+          $fail = 0
+          function Go { python nemotron/nemotron_bench.py @args @a; if ($LASTEXITCODE) { $script:fail = 1; Write-Host "BLAD $LASTEXITCODE" } }
+          Go solo --secs 180 --tag solo
+          Go vosk --secs 180 --tag vosk
+          Go solo --secs 60 --cpus 2 --tag solo-2watki
+          Go duo --live --secs 600 --tag razem-na-zywo
+          Go duo --live --secs 120 --cpus 2 --tag razem-na-zywo-2watki
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wyniki-${{ matrix.os }}-${{ matrix.proba }}
+          path: out
