@@ -1,0 +1,192 @@
+# Próbny instalator z Nemotronem na Windows: build i testy, bez wydania. Repo jest publiczne,
+# więc instalator w Artifacts jest zaszyfrowany (klucz prywatny ma tylko właściciel).
+name: Próbny instalator z Nemotronem
+on:
+  push:
+    branches: [test/nemotron-windows]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      SUFLER_VERSION: "1.4.19.1"
+    steps:
+      - name: Wersja w formacie 1.2.3
+        shell: bash
+        run: '[[ "$SUFLER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "zła wersja"; exit 1; }'
+
+      - uses: actions/checkout@v4
+        with: { path: rel }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Gniewkoss/speech-translate
+          ref: ed9f466faeb2b9168428eab5a5a19265438dc344
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - name: Testy aplikacji
+        working-directory: src
+        shell: pwsh
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -r packaging/requirements-desktop.txt pytest
+          python -m pytest -q tests/test_desktop.py tests/test_nemotron_cpp.py
+
+      - name: Budowanie instalatora
+        working-directory: src
+        shell: pwsh
+        env:
+          SUFLER_BUILD_PY: python
+          PYTHONUTF8: "1"
+        run: |
+          packaging/windows/build.ps1
+          Get-Item dist\*.exe | ForEach-Object { "{0} {1:N0} MB" -f $_.Name, ($_.Length / 1MB) }
+          "biblioteki Nemotrona w aplikacji:"
+          Get-ChildItem dist\Sufler -Recurse -Include *ggml*,*nemo*,*llama*,msvcp140*,vcruntime140*,vcomp140*,*.gguf | ForEach-Object { "{0} {1}" -f $_.FullName.Substring($PWD.Path.Length), $_.Length }
+
+      - name: Instalacja, próba, rozpoznawanie mowy, odinstalowanie
+        working-directory: src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Get-ChildItem dist\Sufler-*-windows-setup.exe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP "Programy Żółw\Sufler"
+          $log = Join-Path $env:RUNNER_TEMP "setup.log"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$dir`"","/LOG=`"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "instalator: kod $($p.ExitCode)" }
+          $exe = Join-Path $dir "Sufler.exe"
+          if (-not (Test-Path $exe)) { throw "brak Sufler.exe" }
+
+          # 1) próba bez okna, dane w folderze ze spacją i polskimi znakami
+          $data = Join-Path $env:RUNNER_TEMP "Dane Żółć"
+          $env:SUFLER_SMOKE = "1"; $env:SUFLER_PORT = "8140"; $env:SUFLER_DATA_DIR = $data
+          $s = Start-Process $exe -Wait -PassThru
+          if ($s.ExitCode -ne 0) { Get-Content (Join-Path $data "logs\sufler.log") -Tail 30; throw "próba: kod $($s.ExitCode)" }
+          Remove-Item Env:SUFLER_SMOKE
+
+          # 2) prawdziwe okno (WebView2), strony i rozpoznawanie mowy z nagrania próby
+          $data2 = Join-Path $env:RUNNER_TEMP "dane-stt"
+          New-Item -ItemType Directory -Force (Join-Path $data2 "recordings") | Out-Null
+          Copy-Item recordings\rehearsal.wav (Join-Path $data2 "recordings")
+          $env:SUFLER_PORT = "8141"; $env:SUFLER_DATA_DIR = $data2; $env:SUFLER_ACCOUNTS = "0"
+          $app = Start-Process $exe -PassThru
+          $base = "http://127.0.0.1:8141"
+          $ok = $false
+          for ($i = 0; $i -lt 90 -and -not $ok; $i++) {
+            try { Invoke-WebRequest "$base/listen" -UseBasicParsing -TimeoutSec 2 | Out-Null; $ok = $true } catch { Start-Sleep 1 }
+          }
+          if (-not $ok) { Get-Content (Join-Path $data2 "logs\sufler.log") -Tail 40; throw "serwer nie odpowiada" }
+          foreach ($path in "/listen", "/operator") {   # bez kont (SUFLER_ACCOUNTS=0) nie ma /login
+            $r = Invoke-WebRequest "$base$path" -UseBasicParsing; Write-Host "$path -> $($r.StatusCode)"
+            if ($r.StatusCode -ne 200) { throw "$path -> $($r.StatusCode)" }
+          }
+          $P = "$base/api/v1/performances"
+          $json = @{ "Content-Type" = "application/json" }
+          Invoke-RestMethod -Method Post $P -Headers $json -Body '{"performance_id":"t","title":"T","langs":["en"],"use_sample_script":true}' | Out-Null
+          Invoke-RestMethod -Method Post "$P/t/simulation/load" -Headers $json -Body '{"audio_path":"rehearsal.wav","speed":0}' | Out-Null
+          Invoke-RestMethod -Method Post "$P/t/simulation/start" | Out-Null
+          for ($i = 0; $i -lt 180; $i++) {
+            $st = Invoke-RestMethod "$P/t/simulation"
+            if ($st.status -ne "running") { break }
+            Start-Sleep 2
+          }
+          $cur = Invoke-RestMethod "$P/t/cursor"
+          Write-Host "nasłuch: $($st.status), silnik $($st.engine), cue $($st.stats.cues), kursor $($cur.line_idx)"
+          if ($st.status -ne "finished" -or $st.stats.cues -lt 15) { Get-Content (Join-Path $data2 "logs\sufler.log") -Tail 40; throw "rozpoznawanie mowy nie działa" }
+
+          # 2b) tempo na żywo: Nemotron ma wstać w zainstalowanej aplikacji i słuchać obok Voska
+          Invoke-RestMethod -Method Post $P -Headers $json -Body '{"performance_id":"n","title":"N","langs":["en"],"use_sample_script":true}' | Out-Null
+          Invoke-RestMethod -Method Post "$P/n/simulation/load" -Headers $json -Body '{"audio_path":"rehearsal.wav","speed":1}' | Out-Null
+          $t0 = Get-Date
+          Invoke-RestMethod -Method Post "$P/n/simulation/start" | Out-Null
+          $h = $null; $ready = $null; $peak = 0
+          for ($i = 0; $i -lt 200; $i++) {
+            $st = Invoke-RestMethod "$P/n/simulation"
+            if ($st.stt_hybrid) { $h = $st.stt_hybrid; if ($h.ready -and -not $ready) { $ready = ((Get-Date) - $t0).TotalSeconds } }
+            foreach ($q in Get-Process Sufler -ErrorAction SilentlyContinue) { $peak = [Math]::Max($peak, $q.WorkingSet64) }
+            if ($st.status -in "finished", "error", "stopped") { break }
+            Start-Sleep 1
+          }
+          $cur = Invoke-RestMethod "$P/n/cursor"
+          Write-Host "NEMOTRON gotowy po $ready s | stan: $($h | ConvertTo-Json -Compress -Depth 5)"
+          Write-Host "NEMOTRON zespol: $($st.stt_ensemble | ConvertTo-Json -Compress -Depth 6)"
+          Write-Host "NEMOTRON nasluch: $($st.status), cue $($st.stats.cues), kursor $($cur.line_idx), najwiekszy proces $([int]($peak / 1MB)) MB"
+          Get-Content (Join-Path $data2 "logs\sufler.log") | Select-String "Lokalny STT|Drugie|nemo|Nemotron" | Select-Object -Last 10 | Out-String | Write-Host
+          if (-not $ready -or $h.fatal -or $h.hypotheses -lt 20) { Get-Content (Join-Path $data2 "logs\sufler.log") -Tail 40; throw "Nemotron nie dziala w aplikacji" }
+          if ($st.status -ne "finished" -or $st.stats.cues -lt 15) { throw "za malo cue z Nemotronem" }
+          Get-Process Sufler -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 3
+
+          # 3) aktualizacja z aplikacji: opis „nowszej” wersji (file://) wskazuje ten sam instalator.
+          #    Sufler pobiera go, sprawdza sumę, zamyka się, instaluje po cichu i uruchamia ponownie.
+          $updLog = Join-Path $env:APPDATA "Sufler\logs\update.log"
+          $hasUpdater = Select-String -Path (Join-Path $PWD "sufler_align\updates.py") -Pattern "launch_windows_setup" -Quiet
+          if ($hasUpdater) {
+            $updDir = Join-Path $env:RUNNER_TEMP "upd"; New-Item -ItemType Directory -Force $updDir | Out-Null
+            $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+            $man = Join-Path $updDir "latest.json"
+            @{ version = "99.0.0"; notes = "test"; assets = @{ windows = @{ url = ([Uri]$setup).AbsoluteUri; size = (Get-Item $setup).Length; sha256 = $sha } } } |
+              ConvertTo-Json -Depth 5 | Set-Content $man -Encoding UTF8
+            $env:SUFLER_UPDATE_URL = ([Uri]$man).AbsoluteUri; $env:SUFLER_PORT = "8143"
+            $old = Start-Process $exe -PassThru
+            $base = "http://127.0.0.1:8143"
+            for ($i = 0; $i -lt 90; $i++) { try { Invoke-WebRequest "$base/listen" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep 1 } }
+            $st = Invoke-RestMethod -Method Post "$base/api/v1/app/update/check"
+            Write-Host "aktualizacja: jest $($st.current), dostępna $($st.latest), można $($st.can_install) $($st.why_not)"
+            if (-not $st.can_install) { throw "aplikacja nie proponuje aktualizacji" }
+            Invoke-RestMethod -Method Post "$base/api/v1/app/update/install" | Out-Null
+            $old.WaitForExit(180000) | Out-Null
+            if (-not $old.HasExited) { throw "stara wersja się nie zamknęła" }
+            $ok = $false
+            $tu = Get-Date
+            for ($i = 0; $i -lt 900 -and -not $ok; $i++) {
+              Start-Sleep 1
+              try { Invoke-WebRequest "$base/listen" -UseBasicParsing -TimeoutSec 2 | Out-Null; $ok = $true } catch {}
+            }
+            if (Test-Path $updLog) { Get-Content $updLog }
+            if (-not $ok) {
+              Write-Host "--- dziennik Suflera"; Get-Content (Join-Path $data2 "logs\sufler.log") -Tail 40
+              foreach ($f in Get-ChildItem (Join-Path $env:APPDATA "Sufler\logs") -ErrorAction SilentlyContinue) { Write-Host "--- $($f.Name)"; Get-Content $f.FullName -Tail 30 }
+              Write-Host "--- folder aktualizacji"; Get-ChildItem (Join-Path $env:LOCALAPPDATA "Sufler\updates") -ErrorAction SilentlyContinue | Format-Table Name, Length | Out-String | Write-Host
+              Write-Host "--- procesy"; Get-CimInstance Win32_Process | Where-Object { $_.Name -match "powershell|Sufler|setup" } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }
+              throw "po aktualizacji Sufler nie wstał"
+            }
+            if (-not (Select-String -Path $updLog -Pattern "kodem 0" -Quiet)) { throw "instalator aktualizacji nie skończył się kodem 0" }
+            Write-Host "Aktualizacja z aplikacji: OK, $([int]((Get-Date) - $tu).TotalSeconds) s"
+            Get-Process Sufler -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 3
+            Remove-Item Env:SUFLER_UPDATE_URL
+          }
+
+          # 4) odinstalowanie
+          $u = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw "folder programu został po odinstalowaniu" }
+          Write-Host "Instalacja, próba, mowa, aktualizacja i odinstalowanie: OK"
+
+      - name: Szyfrowanie instalatora
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          f=$(ls src/dist/Sufler-*-windows-setup.exe)
+          sha256sum "$f" | cut -d' ' -f1 | tee out/sha256.txt
+          openssl rand -hex 32 > pass.txt
+          openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 100000 -salt -in "$f" -out out/setup.enc -pass file:pass.txt
+          openssl pkeyutl -encrypt -pubin -inkey rel/nemotron/trial.pub -pkeyopt rsa_padding_mode:oaep -in pass.txt -out out/pass.enc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probny-instalator-zaszyfrowany
+          path: out
+          retention-days: 3
+          compression-level: 0
