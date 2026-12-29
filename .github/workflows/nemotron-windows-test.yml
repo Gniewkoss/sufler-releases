@@ -38,7 +38,7 @@ jobs:
           get nemo.zip https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/nemo-speech-0.3.1-windows-x86_64-cpu.zip 18b422adc6866fcc0778c6505a5ea0bd5d4e10e4916cde6b8687b63ac25ae3c8 sha256sum
           get pl.gguf https://huggingface.co/shefowl/nemotron-3.5-asr-streaming-0.6b-pl-GGUF/resolve/01967966a282680943374ba92a75028f869f47db/nemotron-3.5-asr-streaming-0.6b-pl.q8_0.gguf e03d4c04bfea220ffb7839e88c38a5e3eef2a9c34a007488a88f743dada56c27 sha256sum
           get d.mp3 https://archive.org/download/moralnosc_pani_dulskiej_1005_librivox/dulskiej_1_zapolska.mp3 3c9b58ab79a8edcf5ddb1c8c5b01d8c5439865e6 sha1sum
-          unzip -q nemo.zip -d nemo
+          python -m zipfile -e nemo.zip nemo
           "$(python -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" -v error -y -i d.mp3 -t 900 -ac 1 -ar 16000 -c:a pcm_s16le d.wav
       - name: Pomiary
         shell: pwsh
